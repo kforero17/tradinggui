@@ -324,6 +324,8 @@ class OpenPosition:
     entry_date: date
     quantity: float
     entry_price: float
+    # The newest open lot: the date of the latest add, or entry_date when never added to.
+    last_entry_date: date
 
 
 @dataclass
@@ -432,6 +434,7 @@ def match_round_trips(fills: list[Fill]) -> tuple[list[RoundTrip], list[OpenPosi
                     quantity=quantity,
                     entry_price=sum(lot.quantity * lot.price for lot in queue)
                     / quantity,
+                    last_entry_date=queue[-1].trade_date,
                 )
             )
 

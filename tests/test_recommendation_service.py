@@ -8,7 +8,7 @@ from loguru import logger
 from src.analysis import recommendation_service as service
 from src.config.settings import settings
 from src.data.broker_import import Fill, Side
-from src.data.database import Database
+from src.data.database import Database, Portfolio
 from src.data.price_history import RefreshResult
 from src.data.ticker_loader import TickerInfo
 
@@ -495,3 +495,106 @@ def test_entry_date_source_and_account_mismatch_warning(
     assert len(mismatch) == 1
     assert "taxable/XOM (fills under Individual -1234)" in mismatch[0]
     assert "AAPL" not in mismatch[0]
+
+
+def _set_add_dates(database, account, ticker, added_at, last_added_at) -> None:
+    session = database.Session()
+    try:
+        record = session.get(Portfolio, (account, ticker))
+        record.added_at, record.last_added_at = added_at, last_added_at
+        session.commit()
+    finally:
+        session.close()
+
+
+def _session_utc(bars: pd.DataFrame, index: int) -> datetime:
+    """Mid-session on bar ``index``, as the naive UTC time the portfolio stores."""
+    return bars.index[index].to_pydatetime().replace(hour=16)
+
+
+# Entered at 100 (stop 96); the 100 low on bar 404 came before the add on bar 405
+# lifted the blended entry to 105 and its stop to 101.
+ADDED_TO = _bars(FLAT + [102.0, 104.0, 106.0, 108.0, 110.0, 101.0, 108.0, 112.0])
+ADDED_TO_ENTRY, ADDED_TO_ADD = 398, 405
+
+
+@pytest.mark.parametrize(
+    ("last_add", "action"), [(None, "EXIT_STOP"), (ADDED_TO_ADD, "ADD_UNIT")]
+)
+def test_added_position_checks_its_blended_stop_from_the_add_on(
+    portfolio, prices, monkeypatch, last_add, action
+):
+    monkeypatch.setitem(HISTORIES, "ADDN", ADDED_TO)
+    portfolio.add_portfolio_ticker("ADDN", 30 * 105.0, 30, account="Roth IRA")
+    _set_add_dates(
+        portfolio,
+        "Roth IRA",
+        "ADDN",
+        _session_utc(ADDED_TO, ADDED_TO_ENTRY),
+        None if last_add is None else _session_utc(ADDED_TO, last_add),
+    )
+
+    run_id = service.generate_run("daily", include_entries=False, now=FIRST_RUN)
+
+    row = _rows_by_ticker(portfolio, run_id)["ADDN"]
+    assert row["action"] == action
+    add_day = ADDED_TO.index[ADDED_TO_ADD].date().isoformat()
+    checked_from_add = f"stop and exit checked from last add {add_day}"
+    assert (checked_from_add in row["reasons"]) is (last_add is not None)
+
+
+def test_evening_add_is_checked_from_that_session(portfolio, prices, monkeypatch):
+    """An add at 21:00 New York time is past midnight UTC, but still that day's session."""
+    monkeypatch.setitem(HISTORIES, "ADDN", ADDED_TO)
+    portfolio.add_portfolio_ticker("ADDN", 30 * 105.0, 30, account="Roth IRA")
+    add_evening_utc = ADDED_TO.index[ADDED_TO_ADD].to_pydatetime() + pd.Timedelta(
+        hours=25
+    )
+    _set_add_dates(
+        portfolio,
+        "Roth IRA",
+        "ADDN",
+        _session_utc(ADDED_TO, ADDED_TO_ENTRY),
+        add_evening_utc,
+    )
+
+    run_id = service.generate_run("daily", include_entries=False, now=FIRST_RUN)
+
+    row = _rows_by_ticker(portfolio, run_id)["ADDN"]
+    assert row["extra"]["rules_from"] == ADDED_TO.index[ADDED_TO_ADD].date().isoformat()
+
+
+def test_broker_position_checks_its_stop_from_the_newest_lot(
+    portfolio, prices, monkeypatch
+):
+    monkeypatch.setitem(HISTORIES, "ADDN", ADDED_TO)
+    portfolio.add_portfolio_ticker("ADDN", 30 * 105.0, 30, account="Roth IRA")
+    portfolio.add_broker_fills(
+        [
+            Fill(
+                "Roth IRA",
+                ADDED_TO.index[ADDED_TO_ENTRY].date(),
+                "ADDN",
+                Side.BUY,
+                20,
+                100.0,
+            ),
+            Fill(
+                "Roth IRA",
+                ADDED_TO.index[ADDED_TO_ADD].date(),
+                "ADDN",
+                Side.BUY,
+                10,
+                115.0,
+            ),
+        ]
+    )
+
+    run_id = service.generate_run("daily", include_entries=False, now=FIRST_RUN)
+
+    row = _rows_by_ticker(portfolio, run_id)["ADDN"]
+    assert row["extra"]["entry_date_source"] == "broker"
+    assert (
+        row["extra"]["entry_date"] == ADDED_TO.index[ADDED_TO_ENTRY].date().isoformat()
+    )
+    assert row["action"] == "ADD_UNIT"

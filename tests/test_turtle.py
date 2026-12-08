@@ -91,6 +91,42 @@ def test_evaluate_position_flags_stop_breach_as_late_exit():
     assert status.stop_price == pytest.approx(96.0)
 
 
+def test_evaluate_position_applies_a_blended_entry_stop_only_after_the_add():
+    # Entered at 100 (stop 96); the dip to a 100 low on day 65 came before the add
+    # on day 66 lifted the blended entry to 105 and its stop to 101.
+    ohlc = _flat_then([102.0, 104.0, 106.0, 108.0, 110.0, 101.0, 108.0, 112.0])
+    entry_day, add_day = ohlc.index[59], ohlc.index[66]
+    config = TurtleConfig.system_2()
+
+    replayed_from_entry = evaluate_position(
+        "XYZ", ohlc, 30, 105.0, entry_day, 100_000, config
+    )
+    from_the_add = evaluate_position(
+        "XYZ", ohlc, 30, 105.0, entry_day, 100_000, config, rules_from=add_day
+    )
+
+    assert replayed_from_entry.action is PositionAction.EXIT_STOP
+    assert from_the_add.stop_price == pytest.approx(101.0)
+    assert from_the_add.first_exit is None
+    assert from_the_add.action is PositionAction.ADD_UNIT
+
+
+def test_evaluate_position_still_stops_out_after_the_add():
+    ohlc = _flat_then([102.0, 104.0, 106.0, 108.0, 110.0, 101.0, 108.0, 112.0, 99.0])
+    status = evaluate_position(
+        "XYZ",
+        ohlc,
+        30,
+        105.0,
+        ohlc.index[59],
+        100_000,
+        TurtleConfig.system_2(),
+        rules_from=ohlc.index[66],
+    )
+    assert status.action is PositionAction.EXIT_STOP
+    assert status.first_exit.exit_date == ohlc.index[-1]
+
+
 def test_evaluate_position_suggests_adding_a_unit_after_half_n_gain():
     ohlc = _flat_then([101.0, 102.0])
     status = evaluate_position(

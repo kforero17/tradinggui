@@ -90,6 +90,9 @@ class Portfolio(Base):
     shares = Column(Float, default=0.0)
     cost_basis = Column(Float, default=0.0)
     added_at = Column(DateTime, default=datetime.utcnow)
+    # When shares were last added (the opening buy or a later add), in UTC.
+    # NULL on rows from before the column; added_at stands in for them.
+    last_added_at = Column(DateTime)
 
 
 OPTION_CONTRACT_MULTIPLIER = 100
@@ -301,6 +304,14 @@ def _json_default(value: Any) -> Any:
 
 def _to_json(value: Any) -> str:
     return json.dumps(value, default=_json_default)
+
+
+def _grows(old_shares: float, new_shares: float) -> bool:
+    """True when the new share count adds to the position, or opens one the other way."""
+    if not new_shares:
+        return False
+    flipped_or_opened = old_shares * new_shares <= 0
+    return flipped_or_opened or abs(new_shares) > abs(old_shares)
 
 
 def _enum_name(value: Any) -> Any:
@@ -553,6 +564,11 @@ class Database:
                     text("ALTER TABLE portfolio ADD COLUMN cost_basis REAL DEFAULT 0.0")
                 )
                 logger.info("Migrated portfolio table: added 'cost_basis' column")
+            if "last_added_at" not in columns:
+                conn.execute(
+                    text("ALTER TABLE portfolio ADD COLUMN last_added_at TIMESTAMP")
+                )
+                logger.info("Migrated portfolio table: added 'last_added_at' column")
             conn.commit()
 
     def _migrate_realized_gains_table(self) -> None:
@@ -813,13 +829,15 @@ class Database:
             if not existing:
                 self._require_account(session, account)
                 self._check_short_allowed(session, account, 0.0, shares)
+                now = datetime.utcnow()
                 session.add(
                     Portfolio(
                         account=account,
                         ticker=ticker,
                         shares=shares,
                         cost_basis=cost_basis,
-                        added_at=datetime.utcnow(),
+                        added_at=now,
+                        last_added_at=now,
                     )
                 )
                 session.commit()
@@ -907,9 +925,10 @@ class Database:
         try:
             record = session.get(Portfolio, (account, ticker))
             if record:
-                self._check_short_allowed(
-                    session, account, record.shares or 0.0, shares
-                )
+                old_shares = record.shares or 0.0
+                self._check_short_allowed(session, account, old_shares, shares)
+                if _grows(old_shares, shares):
+                    record.last_added_at = datetime.utcnow()
                 record.shares = shares
                 session.commit()
                 logger.info(f"Updated {ticker} ({account}) shares to {shares}")
@@ -942,6 +961,7 @@ class Database:
                     "shares": p.shares or 0.0,
                     "cost_basis": p.cost_basis or 0.0,
                     "added_at": p.added_at,
+                    "last_added_at": p.last_added_at,
                 }
                 for p in positions
             ]

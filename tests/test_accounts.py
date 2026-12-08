@@ -55,6 +55,7 @@ def test_migration_moves_old_portfolio_rows_to_default_account(tmp_path, monkeyp
         "shares": 42.0,
         "cost_basis": 30340.0,
         "added_at": datetime(2026, 10, 8, 14, 17, 46, 637744),
+        "last_added_at": None,
     }
     assert positions["SPCX"]["shares"] == -100.0
     assert positions["SPCX"]["account"] == settings.DEFAULT_ACCOUNT
@@ -257,3 +258,30 @@ def test_move_position_refusals_leave_it_in_place(database):
         ("roth", "AAPL"),
         ("taxable", "SPCX"),
     }
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "is_add"),
+    [
+        (10, 15, True),
+        (10, 5, False),
+        (0, 5, True),
+        (-10, -15, True),
+        (-10, -5, False),
+        (10, -5, True),
+        (10, 0, False),
+    ],
+)
+def test_editing_shares_counts_as_an_add_only_when_it_grows_the_position(
+    database, old, new, is_add
+):
+    database.upsert_account("taxable", equity=0.0, cash=0.0, allow_short=True)
+    database.add_portfolio_ticker(
+        "XYZ", cost_basis=1_000.0, shares=old, account="taxable"
+    )
+    [before] = database.get_portfolio_with_shares()
+
+    database.update_portfolio_shares("XYZ", new, account="taxable")
+
+    [after] = database.get_portfolio_with_shares()
+    assert (after["last_added_at"] != before["last_added_at"]) is is_add

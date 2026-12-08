@@ -26,6 +26,7 @@ from ..config.settings import settings
 from ..data.broker_import import apply_splits, match_round_trips
 from ..data.database import db
 from ..data.price_history import (
+    MARKET_TZ,
     last_completed_session,
     load_cached_histories,
     refresh_histories,
@@ -114,10 +115,19 @@ class _Holding:
     shares: float
     entry_price: float
     added_at: datetime | None
+    last_added_at: datetime | None
 
     @property
     def direction(self) -> Direction:
         return direction_of(self.shares)
+
+
+@dataclass(frozen=True)
+class _LotDates:
+    """Trade dates of a broker position's oldest and newest open lots."""
+
+    first: date
+    last: date
 
 
 @dataclass
@@ -160,10 +170,21 @@ def _holdings(
             continue
         holdings.append(
             _Holding(
-                row["account"], ticker, shares, cost / abs(shares), row["added_at"]
+                row["account"],
+                ticker,
+                shares,
+                cost / abs(shares),
+                row["added_at"],
+                row.get("last_added_at"),
             )
         )
     return holdings
+
+
+def _market_date(utc: datetime) -> date:
+    """The exchange's calendar date at a naive UTC time: an add made in the
+    evening, New York time, belongs to that day's session, not the next one."""
+    return utc.replace(tzinfo=timezone.utc).astimezone(MARKET_TZ).date()
 
 
 def _held_directions(
@@ -234,8 +255,8 @@ def _broker_entry_dates(
     holdings: Sequence[_Holding],
     histories: Mapping[str, pd.DataFrame],
     fill_accounts: set[tuple[str, str]],
-) -> dict[tuple[str, str, Direction], date]:
-    """Earliest open-lot date per (account, symbol, direction) from FIFO-matched broker fills.
+) -> dict[tuple[str, str, Direction], _LotDates]:
+    """Oldest and newest open-lot dates per (account, symbol, direction) from FIFO-matched broker fills.
 
     ``fill_accounts`` receives the (account, symbol) pairs of the held
     tickers' fills, whatever the account.
@@ -257,7 +278,9 @@ def _broker_entry_dates(
     }
     _, open_positions = match_round_trips(apply_splits(fills, splits))
     return {
-        (o.account, o.symbol.upper(), Direction[o.direction.name]): o.entry_date
+        (o.account, o.symbol.upper(), Direction[o.direction.name]): _LotDates(
+            o.entry_date, o.last_entry_date
+        )
         for o in open_positions
     }
 
@@ -284,9 +307,16 @@ def _evaluate_positions(
             )
             continue
         note = notes.setdefault((h.account, h.ticker), _Note())
-        entry_date = entry_dates.get((h.account, h.ticker, h.direction))
+        lots = entry_dates.get((h.account, h.ticker, h.direction))
+        entry_date: date | datetime
+        rules_from: date | None
         source = ENTRY_DATE_BROKER
-        if entry_date is None:
+        if lots is not None:
+            entry_date, rules_from = lots.first, lots.last
+        else:
+            rules_from = (
+                _market_date(h.last_added_at) if h.last_added_at is not None else None
+            )
             why = (
                 f"no broker fills for account {h.account}"
                 if (h.account, h.ticker) not in fill_accounts
@@ -300,9 +330,19 @@ def _evaluate_positions(
                 entry_date, source = now, ENTRY_DATE_RUN
                 note.reasons.append(f"entry date is the run date ({why}, no added_at)")
         note.extra["entry_date_source"] = source
+        if rules_from is not None and rules_from > pd.Timestamp(entry_date).date():
+            note.extra["rules_from"] = rules_from.isoformat()
+            note.reasons.append(f"stop and exit checked from last add {rules_from}")
         try:
             status = evaluate_position(
-                h.ticker, ohlc, h.shares, h.entry_price, entry_date, equity, config
+                h.ticker,
+                ohlc,
+                h.shares,
+                h.entry_price,
+                entry_date,
+                equity,
+                config,
+                rules_from=rules_from,
             )
         except (IndexError, KeyError, ValueError) as e:
             logger.exception(f"Could not evaluate {h.account}/{h.ticker}")

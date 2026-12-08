@@ -277,12 +277,18 @@ def evaluate_position(
     entry_date: date | pd.Timestamp,
     equity: float,
     config: TurtleConfig,
+    rules_from: date | pd.Timestamp | None = None,
 ) -> PositionStatus:
     """Apply the Turtle stop, exit channel and add rules to an open position.
 
     Negative ``shares`` is a short: the stop sits above the entry, the exit
     level is the exit-period high and adds come below the entry. ``entry_price``
     is always the positive per-share fill price.
+
+    The stop and the exit channel are replayed over the bars after
+    ``rules_from`` (default ``entry_date``). After an add, ``entry_price`` is
+    the blended cost, whose stop only applies from the add on: replaying it
+    from the first entry fires stops the position never had.
     """
     direction = direction_of(shares)
     sign = direction.value
@@ -308,7 +314,10 @@ def evaluate_position(
     units_held = shares / unit_at_entry if unit_at_entry else float("nan")
     # Negative shares flip the sign, so this is the loss to the stop either way.
     open_risk = max(shares * (last_close - stop_price), 0.0)
-    exit_event = first_exit(ohlc, entry_ts, entry_price, n_at_entry, config, direction)
+    rules_ts = entry_ts if rules_from is None else pd.Timestamp(rules_from).normalize()
+    exit_event = first_exit(
+        ohlc, max(entry_ts, rules_ts), entry_price, n_at_entry, config, direction
+    )
 
     if exit_event is not None and exit_event.reason is ExitReason.STOP:
         action = PositionAction.EXIT_STOP

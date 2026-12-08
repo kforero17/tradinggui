@@ -124,6 +124,20 @@ def test_open_lots_are_reported_as_open_positions():
     assert open_positions[0].quantity == 6
 
 
+def test_open_position_reports_its_oldest_and_newest_open_lots():
+    _, [position] = match_round_trips(
+        [
+            _fill(1, Side.BUY, 10, 10.0),
+            _fill(2, Side.BUY, 10, 11.0),
+            _fill(3, Side.SELL, 12, 12.0),
+            _fill(6, Side.BUY, 5, 13.0),
+        ]
+    )
+    # FIFO consumed the day-1 lot, so the oldest open lot is day 2's remainder.
+    assert position.entry_date == date(2025, 1, 2)
+    assert position.last_entry_date == date(2025, 1, 6)
+
+
 def test_splits_restate_earlier_fills_on_todays_share_basis():
     fills = [
         _fill(1, Side.BUY, 10, 600.0, "NVDA"),
